@@ -1,5 +1,5 @@
-// @description Adds filename, extension, link and embed filters to Discord search, plus /findfiles for partial filenames.
-// @version 1.0.0
+// @description Adds Discord search filters and searches DM history for partial filenames with /findfiles.
+// @version 1.1.0
 // @permissions discord
 
 (() => {
@@ -147,111 +147,342 @@
   phoenix.discord.onRequest({ method: "POST", pathSuffix: "/messages/search/tabs" }, rewriteSearchTabs);
 
   const messagesPerPage = 100;
+  const resultsPerPage = 12;
   const snowflake = value => typeof value === "string" && /^\d{1,20}$/.test(value);
   const fold = value => value.normalize("NFC").toLowerCase();
-  let activeScan = 0;
-  const cancelScan = () => { activeScan += 1; };
-  phoenix.onUnload(cancelScan);
-  phoenix.onAccountSwitch?.(cancelScan);
+  const userName = user => user?.global_name || user?.username;
+  let activeScan;
 
-  async function getDiscord(path) {
-    const response = await phoenix.discord.get(path);
-    if (response.status === 429) throw new Error("Discord rate-limited the search. Try again shortly.");
-    if (response.status === 403 || response.status === 404) throw new Error("Discord could not read this channel.");
-    if (!response.ok) throw new Error(`Discord returned HTTP ${response.status}.`);
-    return response.json();
+  function clearSearch() {
+    activeScan?.stop();
+    activeScan = undefined;
   }
 
-  async function findFiles(channelId, fragment, scan) {
-    const needle = fold(fragment);
-    const here = phoenix.here?.();
-    let guildId = here?.channelId === channelId ? here.guildId : undefined;
-    let before;
-    let scanned = 0;
+  phoenix.onUnload(clearSearch);
+  phoenix.onAccountSwitch?.(clearSearch);
 
-    while (scan === activeScan) {
-      const messages = await getDiscord(`/channels/${channelId}/messages?limit=${messagesPerPage}${before ? `&before=${before}` : ""}`);
-      if (scan !== activeScan) return;
-      if (!Array.isArray(messages)) throw new Error("Discord returned an unexpected message list.");
-      scanned += messages.length;
+  function isSearching(scan) {
+    return activeScan === scan && !scan.stopped;
+  }
 
-      const results = [];
-      for (const message of messages) {
-        if (!snowflake(message?.id) || !Array.isArray(message.attachments)) continue;
-        const names = message.attachments
-          .filter(attachment => typeof attachment?.filename === "string" && fold(attachment.filename).includes(needle))
-          .map(attachment => attachment.filename);
-        if (names.length) results.push({ message, names });
-      }
-
-      if (results.length && guildId === undefined) {
-        const channel = await getDiscord(`/channels/${channelId}`);
-        if (scan !== activeScan) return;
-        guildId = channel.guild_id ?? null;
-      }
-
-      const next = messages.at(-1)?.id;
-      const hasOlder = messages.length === messagesPerPage && snowflake(next) &&
-        (!before || BigInt(next) < BigInt(before));
-      const buttons = [];
-      if (hasOlder) buttons.push("Search older messages");
-      if (results.length && phoenix.ui.openUrl) buttons.push("Open result");
-      if (results.length) buttons.push("Copy message links");
-
-      const summary = results.length
-        ? `${results.length} matching messages in this batch.`
-        : "No matching files in this batch.";
-      const lines = results.map(({ message, names }) => {
-        const author = message.author?.global_name || message.author?.username;
-        const date = message.timestamp?.slice(0, 10);
-        return [names.join(", "), [author, date].filter(Boolean).join(" · ")].filter(Boolean).join("\n");
-      });
-      const status = `${summary} ${scanned} messages checked.${hasOlder ? "" : " End of available history."}`;
-      const choice = await phoenix.ui.showSheet({
-        title: `Files containing “${fragment}”`,
-        text: [status, ...lines].join("\n\n"),
-        options: buttons,
-      });
-      if (scan !== activeScan) return;
-      if (buttons[choice] === "Search older messages") {
-        before = next;
-        phoenix.ui.toast("Checking older messages…");
-        continue;
-      }
-
-      const links = results.map(({ message }) =>
-        `https://discord.com/channels/${snowflake(guildId) ? guildId : "@me"}/${channelId}/${message.id}`);
-      if (buttons[choice] === "Copy message links") {
-        phoenix.ui.copy(links.join("\n"));
-        phoenix.ui.toast("Message links copied.");
-      } else if (buttons[choice] === "Open result") {
-        const result = results.length === 1 ? 0 : await phoenix.ui.choose({
-          title: "Open message",
-          options: results.map(({ names }) => names.join(", ")),
-        });
-        if (scan === activeScan && links[result]) phoenix.ui.openUrl(links[result]);
-      }
-      return;
+  class DiscordError extends Error {
+    constructor(status) {
+      super(status === 429 ? "Discord is rate-limiting the search. Try again later." : `Discord returned HTTP ${status}.`);
+      this.status = status;
     }
   }
 
+  async function searchRequest(scan, send, waitForIndex = false) {
+    for (let attempt = 0; isSearching(scan); attempt += 1) {
+      const delay = scan.nextRequestAt - Date.now();
+      if (delay > 0) {
+        await new Promise((resolve, reject) => {
+          scan.wake = resolve;
+          phoenix.sleep(delay).then(resolve, reject);
+        });
+        scan.wake = undefined;
+      }
+      if (!isSearching(scan)) return;
+
+      const response = await send();
+      scan.nextRequestAt = Date.now() + 350;
+      if (!isSearching(scan)) return;
+
+      const indexing = waitForIndex && response.status === 202;
+      if (!indexing && response.status !== 429) {
+        if (!response.ok) throw new DiscordError(response.status);
+        return response.json();
+      }
+
+      if (attempt === 3) throw new DiscordError(response.status);
+      let seconds;
+      try { seconds = response.json()?.retry_after; } catch { /* Retry using the fallback delay. */ }
+      const wait = Number.isFinite(seconds) ? Math.max(1000, Math.ceil(seconds * 1000)) : 3000;
+      if (wait > 3600000) throw new DiscordError(response.status);
+      scan.nextRequestAt = Date.now() + wait;
+      updateProgress(scan, indexing ? "Waiting for Discord’s DM index" : "Waiting for Discord’s rate limit");
+    }
+  }
+
+  function describeChannel(channel) {
+    const recipients = Array.isArray(channel.recipients) ? channel.recipients.map(userName).filter(Boolean) : [];
+    const privateLabel = channel.type === 1 || channel.type === 3 ? `DM ${channel.id}` : "";
+    return { id: channel.id, guildId: channel.guild_id, label: channel.name || recipients.join(", ") || privateLabel };
+  }
+
+  function collectFileMatches(scan, message, channel) {
+    if (!snowflake(message?.id) || !snowflake(channel?.id) || scan.matches.has(message.id)) return;
+    const names = new Set();
+    const pending = [message];
+    while (pending.length) {
+      const item = pending.pop();
+      for (const attachment of item.attachments ?? []) {
+        const name = attachment?.filename;
+        if (typeof name === "string" && fold(name).includes(scan.needle)) names.add(name);
+      }
+      for (const snapshot of item.message_snapshots ?? []) {
+        if (snapshot?.message) pending.push(snapshot.message);
+      }
+    }
+    if (names.size) scan.matches.set(message.id, {
+      id: message.id,
+      channel,
+      names: [...names].join(", "),
+      author: userName(message.author),
+      date: message.timestamp?.slice(0, 10),
+    });
+  }
+
+  function updateProgress(scan, stage) {
+    const now = Date.now();
+    if (now < scan.nextUpdateAt) return;
+    scan.nextUpdateAt = now + (scan.panel ? 1000 : 20000);
+    const text = `${stage} · ${scan.checked} messages checked · ${scan.matches.size} matches`;
+    if (scan.panel) scan.panel.update({ sections: [{ type: "text", text }] });
+    else phoenix.ui.toast(`${text}. Use /stopfindfiles to stop.`);
+  }
+
+  async function scanChannelHistory(scan, channels) {
+    const complete = new Set();
+    let remaining = [...channels];
+    while (remaining.length && isSearching(scan)) {
+      const nextRound = [];
+      // Check the newest page of every conversation before going back further in any one of them.
+      for (const channel of remaining) {
+        if (!isSearching(scan)) break;
+        updateProgress(scan, `Reading history (${complete.size}/${channels.length} chats finished)`);
+        const before = channel.before ? `&before=${channel.before}` : "";
+        let messages;
+        try {
+          messages = await searchRequest(scan, () => phoenix.discord.get(
+            `/channels/${channel.id}/messages?limit=${messagesPerPage}${before}`,
+          ));
+        } catch (error) {
+          if (error.status !== 403 && error.status !== 404) throw error;
+          scan.skipped += 1;
+          continue;
+        }
+        if (!isSearching(scan)) break;
+        if (!Array.isArray(messages)) throw new Error("Discord returned an unexpected message list.");
+        scan.checked += messages.length;
+        for (const message of messages) collectFileMatches(scan, message, channel);
+
+        if (messages.length < messagesPerPage) {
+          complete.add(channel.id);
+          continue;
+        }
+        const next = messages.at(-1)?.id;
+        if (!snowflake(next) || (channel.before && BigInt(next) >= BigInt(channel.before))) {
+          scan.skipped += 1;
+          continue;
+        }
+        channel.before = next;
+        nextRound.push(channel);
+      }
+      remaining = nextRound;
+    }
+    return complete;
+  }
+
+  async function scanIndexedDms(scan, complete) {
+    let cursor;
+    const channels = new Map();
+    while (isSearching(scan)) {
+      updateProgress(scan, "Checking Discord’s index for closed DMs");
+      const files = { has: ["file"], limit: 25, sort_by: "timestamp", sort_order: "desc" };
+      if (cursor) files.cursor = cursor;
+      const data = await searchRequest(scan, () => phoenix.discord.post(
+        "/users/@me/messages/search/tabs", { tabs: { files } },
+      ), true);
+      if (!isSearching(scan)) return;
+      const tab = data?.tabs?.files;
+      if (!Array.isArray(tab?.messages)) throw new Error("Discord returned an unexpected DM index response.");
+      if (data.doing_deep_historical_index) scan.indexing = true;
+      for (const channel of tab.channels ?? []) {
+        if (snowflake(channel?.id)) channels.set(channel.id, describeChannel(channel));
+      }
+      for (const group of tab.messages) {
+        for (const message of Array.isArray(group) ? group : [group]) {
+          const id = message?.channel_id;
+          if (!snowflake(id) || complete.has(id) || message.hit === false) continue;
+          scan.checked += 1;
+          collectFileMatches(scan, message, channels.get(id) ?? { id, label: `DM ${id}` });
+        }
+      }
+      const next = tab.cursor;
+      if (!next || !Object.keys(next).length) return;
+      if (next.type !== "timestamp" || !snowflake(next.timestamp) ||
+          (cursor && BigInt(next.timestamp) >= BigInt(cursor.timestamp))) {
+        throw new Error("Discord stopped advancing the DM index cursor.");
+      }
+      cursor = next;
+    }
+  }
+
+  async function showMatches(scan) {
+    const ordered = [...scan.matches.values()].sort((a, b) =>
+      b.id.length - a.id.length || b.id.localeCompare(a.id));
+    const pages = Math.max(1, Math.ceil(ordered.length / resultsPerPage));
+    const status = [
+      scan.stopped ? "Search stopped. Showing matches found so far." : scan.error ? "Search ended early." : "Search complete.",
+      `${ordered.length} matching messages · ${scan.checked} messages checked`,
+      scan.skipped === 1 ? "One chat could not be fully read." :
+        scan.skipped > 1 ? `${scan.skipped} chats could not be fully read.` : "",
+      scan.indexing ? "Discord is still indexing some DM history." : "",
+      scan.error,
+    ].filter(Boolean).join("\n");
+
+    let page = 0;
+    while (activeScan === scan) {
+      const start = page * resultsPerPage;
+      const results = ordered.slice(start, start + resultsPerPage);
+      const links = results.map(({ id, channel }) =>
+        `https://discord.com/channels/${snowflake(channel.guildId) ? channel.guildId : "@me"}/${channel.id}/${id}`);
+      const lines = results.map(({ names, channel, author, date }) =>
+        [names, [channel.label, author, date].filter(Boolean).join(" · ")].filter(Boolean).join("\n"));
+      const buttons = [];
+      if (page > 0) buttons.push("Previous page");
+      if (page + 1 < pages) buttons.push("Next page");
+      if (results.length && phoenix.ui.openUrl) buttons.push("Open result");
+      if (results.length) buttons.push("Copy message links");
+
+      const choice = await phoenix.ui.showSheet({
+        title: `Files containing “${scan.fragment}”`,
+        text: [status, pages > 1 ? `Page ${page + 1} of ${pages}` : "", ...lines].filter(Boolean).join("\n\n"),
+        options: buttons,
+      });
+      if (activeScan !== scan) return;
+      switch (buttons[choice]) {
+        case "Previous page": page -= 1; break;
+        case "Next page": page += 1; break;
+        case "Copy message links":
+          phoenix.ui.copy(links.join("\n"));
+          phoenix.ui.toast("Message links copied.");
+          break;
+        case "Open result": {
+          const index = results.length === 1 ? 0 : await phoenix.ui.choose({
+            title: "Open message",
+            options: results.map(({ names, channel }) => [names, channel.label].filter(Boolean).join(" · ")),
+          });
+          if (activeScan === scan && links[index]) {
+            phoenix.ui.openUrl(links[index]);
+            return;
+          }
+          break;
+        }
+        default: return;
+      }
+    }
+  }
+
+  async function scanFiles(scan, channelId) {
+    try {
+      const desktop = ["linux", "windows", "macos"].includes(phoenix.platform);
+      if (desktop && typeof phoenix.ui.showFloatingPanel === "function") {
+        try {
+          scan.panel = phoenix.ui.showFloatingPanel({
+            title: "Finding files",
+            sections: [{ type: "text", text: "Starting search…" }],
+            header: [{ type: "button", label: "Stop", onPress: scan.stop }],
+            onClose: scan.stop,
+          });
+        } catch { /* Toast progress and /stopfindfiles work without a floating panel. */ }
+      }
+      updateProgress(scan, channelId ? "Searching this conversation" : "Finding direct and group messages");
+
+      let channels;
+      if (channelId) {
+        const here = phoenix.here?.();
+        if (here?.channelId === channelId) {
+          channels = [{ id: channelId, guildId: here.guildId, label: "" }];
+        } else {
+          const channel = await searchRequest(scan, () => phoenix.discord.get(`/channels/${channelId}`));
+          if (!isSearching(scan)) return;
+          channels = [describeChannel({ ...channel, id: channelId })];
+        }
+      } else {
+        const privateChannels = await searchRequest(scan, () => phoenix.discord.get("/users/@me/channels"));
+        if (!isSearching(scan)) return;
+        if (!Array.isArray(privateChannels)) throw new Error("Discord returned an unexpected DM list.");
+        const unique = new Map();
+        for (const channel of privateChannels) {
+          if (snowflake(channel?.id) && (channel.type === 1 || channel.type === 3)) {
+            unique.set(channel.id, describeChannel(channel));
+          }
+        }
+        channels = [...unique.values()];
+      }
+
+      const complete = await scanChannelHistory(scan, channels);
+      if (!channelId && isSearching(scan)) {
+        try {
+          await scanIndexedDms(scan, complete);
+        } catch (error) {
+          scan.error = `The indexed search for closed DMs was incomplete. ${error.message}`;
+        }
+      }
+    } catch (error) {
+      scan.error = error.message || "Discord could not complete the search.";
+    } finally {
+      scan.running = false;
+      scan.panel?.close();
+      if (activeScan === scan) {
+        await showMatches(scan);
+        if (activeScan === scan) activeScan = undefined;
+      }
+    }
+  }
+
+  function registerFileSearch(name, description, hereOnly = false) {
+    phoenix.commands.register({
+      name,
+      description,
+      options: [{ name: "name", description: "Part of the filename", required: true, maxLength: 128 }],
+      execute(args, ctx) {
+        const fragment = String(ctx.options?.name ?? args).trim();
+        if (!fragment || fragment.length > 128) {
+          ctx.reply("Enter up to 128 characters of the filename.");
+          return;
+        }
+        if (hereOnly && !snowflake(ctx.channelId)) {
+          ctx.reply("Open the channel or DM you want to search first.");
+          return;
+        }
+        if (activeScan?.running) {
+          ctx.reply("A file search is already running. Use /stopfindfiles to stop it.");
+          return;
+        }
+
+        const scan = {
+          fragment,
+          needle: fold(fragment),
+          matches: new Map(),
+          checked: 0,
+          skipped: 0,
+          nextRequestAt: 0,
+          nextUpdateAt: 0,
+          running: true,
+          stop() {
+            scan.stopped = true;
+            scan.wake?.();
+          },
+        };
+        activeScan = scan;
+        void scanFiles(scan, hereOnly ? ctx.channelId : null).catch(error => {
+          if (activeScan === scan) phoenix.ui.toast(error.message || "Could not show file search results.");
+        });
+      },
+    });
+  }
+
+  registerFileSearch("findfiles", "Find partial filenames throughout your DM and group DM history");
+  registerFileSearch("findfileshere", "Find partial filenames throughout this conversation’s history", true);
   phoenix.commands.register({
-    name: "findfiles",
-    description: "Find files by part of their name in this channel or DM",
-    options: [{ name: "name", description: "Part of the filename", required: true, maxLength: 128 }],
-    async execute(args, ctx) {
-      const fragment = String(ctx.options?.name ?? args).trim();
-      if (!fragment || fragment.length > 128 || !snowflake(ctx.channelId)) {
-        ctx.reply("Open a channel or DM and enter up to 128 characters of the filename.");
-        return;
-      }
-      phoenix.ui.toast("Checking recent messages for matching files…");
-      const scan = ++activeScan;
-      try {
-        await findFiles(ctx.channelId, fragment, scan);
-      } catch (error) {
-        if (scan === activeScan) phoenix.ui.toast(error.message || "Could not search this channel.");
-      }
+    name: "stopfindfiles",
+    description: "Stop the active file search and show matches found so far",
+    execute() {
+      if (activeScan?.running) activeScan.stop();
+      else phoenix.ui.toast("No file search is running.");
     },
   });
 })();
